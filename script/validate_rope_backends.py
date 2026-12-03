@@ -54,11 +54,17 @@ DEFAULT_PATCH = (1, 2, 2)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch", type=int, default=1, help="batch size (B > 1 exercises the kernels' row flattening)")
     parser.add_argument("--seq", type=int, default=DEFAULT_SEQ, help="latent token count")
     parser.add_argument("--heads", type=int, default=DEFAULT_HEADS)
     parser.add_argument("--head-dim", type=int, default=DEFAULT_HEAD_DIM)
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--steps", type=int, default=20, help="update steps for the trajectory")
+    parser.add_argument(
+        "--guards",
+        action="store_true",
+        help="only run the boundary self-check: every rejected input must raise BackendUnavailable",
+    )
     parser.add_argument("--lr", type=float, default=1e-2, help="step size of the trajectory")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=100)
@@ -74,11 +80,11 @@ def build_case(args: argparse.Namespace, device: torch.device, dtype: torch.dtyp
     side = max(1, int(round(args.seq ** (1 / 3))))
     index = torch.arange(args.seq, dtype=torch.long)
     grid_ids = torch.stack([index // (side * side), (index // side) % side, index % side], dim=0)
-    grid_ids = grid_ids.unsqueeze(0).to(device)
+    grid_ids = grid_ids.unsqueeze(0).expand(args.batch, -1, -1).to(device)
     freqs = rope(grid_ids)[:, :, None]
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
     x = torch.randn(
-        1, args.seq, args.heads, args.head_dim, generator=generator, dtype=torch.float32
+        args.batch, args.seq, args.heads, args.head_dim, generator=generator, dtype=torch.float32
     ).to(device=device, dtype=dtype)
     return x, freqs
 
@@ -149,11 +155,62 @@ def trajectory(
     return weights, times
 
 
+
+def guard_self_check(device: torch.device, dtype: torch.dtype) -> int:
+    """Every unsupported input must be rejected, not abort the process or corrupt data.
+
+    The Triton lowering pass aborts the whole interpreter on a non-f32 conversion, and a
+    table with a head axis is read at the wrong offset, so these cases cannot be caught
+    after the launch: they have to be refused up front.
+    """
+    from modules.rope_fused import BackendUnavailable, _musa_guard, _triton_guard
+
+    def make(batch=1, seq=8, heads=2, dim=8, table_heads=1, table_batch=None,
+             table_dtype=torch.complex64):
+        table_batch = batch if table_batch is None else table_batch
+        x = torch.randn(batch, seq, heads, dim, device=device, dtype=dtype)
+        angle = torch.rand(
+            table_batch, seq, table_heads, dim // 2, device=device, dtype=torch.float32
+        )
+        freqs = torch.polar(torch.ones_like(angle), angle).to(table_dtype)
+        return x, freqs
+
+    cases = [
+        ("complex128 table", _triton_guard, make(table_dtype=torch.complex128)),
+        ("table with a head axis", _triton_guard, make(heads=2, table_heads=2)),
+        ("odd head dimension", _triton_guard, make(dim=9)),
+        ("table batch mismatch", _musa_guard, make(batch=2, table_batch=1)),
+    ]
+    failures = 0
+    print("boundary self-check (each case must raise BackendUnavailable)")
+    for label, guard, (x, freqs) in cases:
+        reason = guard(x, freqs)
+        try:
+            if reason is not None:
+                raise BackendUnavailable(reason)
+            print(f"  {label}: NOT REJECTED")
+            failures += 1
+        except BackendUnavailable as exc:
+            print(f"  {label}: rejected ({exc})")
+
+    # B > 1 must stay supported: the kernels flatten (batch, position) into one row index.
+    x, freqs = make(batch=2)
+    rejected = _triton_guard(x, freqs)
+    print(f"  B=2 activation: {'rejected: ' + rejected if rejected else 'accepted'}")
+    if rejected:
+        failures += 1
+    print(f"boundary self-check: {len(cases)} rejected, failures={failures}")
+    return failures
+
+
 def main() -> int:
     args = parse_args()
     bootstrap_musa()
     device = get_torch_device(0)
     dtype = getattr(torch, args.dtype)
+    if args.guards:
+        os.environ.setdefault("LINGBOT_ROPE_MODE", "kernel")
+        return 1 if guard_self_check(device, dtype) else 0
     print(f"device {device} dtype {args.dtype} torchada {is_torchada_active()}")
     print(
         f"LINGBOT_ROPE_MODE={os.environ.get('LINGBOT_ROPE_MODE', 'eager')} "

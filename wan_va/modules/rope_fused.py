@@ -121,18 +121,39 @@ def _mu_space_available() -> bool:
     return _load_rope_3d() is not None
 
 
-def _mu_space_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    """Rotate with the muSPACE MUSA kernel; ``rope_3d`` supplies the backward."""
-    rope_3d = _load_rope_3d()
-    if rope_3d is None:
-        raise BackendUnavailable("mu_space is not importable")
+def _musa_guard(x: torch.Tensor, freqs: torch.Tensor) -> str | None:
+    """Return why muSPACE cannot take this call, or ``None`` when it can.
+
+    Shared with ``rope_backend`` so a dry run cannot advertise a backend whose real
+    call would then be rejected.
+    """
+    if _load_rope_3d() is None:
+        return "mu_space is not importable"
     # The kernel is a MUSA kernel: its FFI entry refuses any other device, and a
     # torchada-mapped ``cuda:N`` tensor is not a MUSA tensor there, so require the
     # plain torch_musa device type instead of probing the call.
     if x.device.type != "musa":
-        raise BackendUnavailable(f"mu_space needs a musa tensor, got {x.device.type}")
-    if x.dim() != 4 or x.shape[-1] % 2 or not torch.is_complex(freqs):
-        raise BackendUnavailable("unsupported shape or table dtype for mu_space")
+        return f"mu_space needs a musa tensor, got {x.device.type}"
+    if x.dim() != 4:
+        return f"mu_space needs a 4-D activation, got {x.dim()}-D"
+    if x.shape[-1] % 2:
+        return f"mu_space needs an even head dimension, got {x.shape[-1]}"
+    if not torch.is_complex(freqs) or freqs.dtype != torch.complex64:
+        return f"mu_space needs a complex64 table, got {freqs.dtype}"
+    # The operator walks its own table rows, so the table must be per batch and
+    # broadcast over heads; a head axis in the table would be read as the wrong row.
+    expected = (x.shape[0], x.shape[1], 1, x.shape[-1] // 2)
+    if tuple(freqs.shape) != expected:
+        return f"mu_space needs a table of shape {expected}, got {tuple(freqs.shape)}"
+    return None
+
+
+def _mu_space_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    """Rotate with the muSPACE MUSA kernel; ``rope_3d`` supplies the backward."""
+    reason = _musa_guard(x, freqs)
+    if reason is not None:
+        raise BackendUnavailable(reason)
+    rope_3d = _load_rope_3d()
 
     return rope_3d(x if x.is_contiguous() else x.contiguous(), freqs, backend="musa")
 
@@ -234,20 +255,49 @@ if _triton_available():
             # freqs is a precomputed cos/sin table, never a parameter
             return grad_x, None
 
-    def _triton_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        if x.dim() != 4 or x.shape[0] != 1 or not torch.is_complex(freqs):
-            raise BackendUnavailable("unsupported shape for the Triton rope kernel")
-        if not x.is_contiguous():
-            x = x.contiguous()
-        if x.requires_grad or x.grad_fn is not None:
-            return _FusedRoPE.apply(x, freqs)
-        # inference / eval: no graph to build
-        return _launch(x, torch.view_as_real(freqs.contiguous()), 1.0)
-
 else:
+    _launch = None
+    _FusedRoPE = None
 
-    def _triton_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-        raise BackendUnavailable("triton is not importable")
+
+def _triton_guard(x: torch.Tensor, freqs: torch.Tensor) -> str | None:
+    """Return why the Triton kernel cannot take this call, or ``None`` when it can.
+
+    Each rejection covers a case the kernel cannot express:
+
+    * a non-complex64 table reaches the lowering pass, which aborts the process on
+      ``Assertion 'inElemTy.isF32()' failed`` - a Python ``except`` never sees it;
+    * a table with a head axis is read at the wrong offset and comes back silently
+      wrong (measured max_abs 1.49 on S5000);
+    * an odd head dimension leaves the last column of ``empty_like`` unwritten.
+
+    ``x.shape[0]`` is *not* restricted: the kernel flattens ``(batch, position)`` into
+    one row index and the contiguous strides make that flattening exact, so B > 1 works.
+    """
+    if not _triton_available():
+        return "triton is not importable"
+    if x.dim() != 4:
+        return f"the Triton kernel needs a 4-D activation, got {x.dim()}-D"
+    if x.shape[-1] % 2:
+        return f"the Triton kernel needs an even head dimension, got {x.shape[-1]}"
+    if not torch.is_complex(freqs) or freqs.dtype != torch.complex64:
+        return f"the Triton kernel needs a complex64 table, got {freqs.dtype}"
+    expected = (x.shape[0], x.shape[1], 1, x.shape[-1] // 2)
+    if tuple(freqs.shape) != expected:
+        return f"the Triton kernel needs a table of shape {expected}, got {tuple(freqs.shape)}"
+    return None
+
+
+def _triton_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    reason = _triton_guard(x, freqs)
+    if reason is not None:
+        raise BackendUnavailable(reason)
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if x.requires_grad or x.grad_fn is not None:
+        return _FusedRoPE.apply(x, freqs)
+    # inference / eval: no graph to build
+    return _launch(x, torch.view_as_real(freqs.contiguous()), 1.0)
 
 
 # --------------------------------------------------------------------------------------
@@ -281,23 +331,28 @@ def _requested_backends() -> list[str]:
     return [_MU_SPACE, _TRITON]
 
 
+def _backend_importable(name: str) -> bool:
+    return _load_rope_3d() is not None if name == _MU_SPACE else _triton_available()
+
+
+_GUARDS = {_MU_SPACE: _musa_guard, _TRITON: _triton_guard}
+
+
 def rope_backend(x: torch.Tensor | None = None, freqs: torch.Tensor | None = None) -> str:
     """Return the backend ``apply_rotary_emb`` would use, without running it.
 
-    ``LINGBOT_ROPE_MODE=eager`` reports ``eager``. Otherwise the first fused backend that
-    reports itself usable for ``x``/``freqs`` is returned; when both decline, ``eager``.
+    ``LINGBOT_ROPE_MODE=eager`` reports ``eager``. With ``x``/``freqs`` the same guards
+    the real call uses are applied, so this cannot name a backend that would then be
+    rejected; without them it reports the first importable fused backend.
     """
 
     if os.environ.get("LINGBOT_ROPE_MODE", "eager").strip().lower() != "kernel":
         return _EAGER
     for name in _requested_backends():
-        if name == _MU_SPACE:
-            if not _mu_space_available():
-                continue
-            if x is not None and x.device.type != "musa":
-                continue
-            return name
-        if name == _TRITON and _triton_available():
+        if x is None or freqs is None:
+            if _backend_importable(name):
+                return name
+        elif _GUARDS[name](x, freqs) is None:
             return name
     return _EAGER
 
@@ -307,13 +362,32 @@ def apply_rotary_emb(x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
 
     if os.environ.get("LINGBOT_ROPE_MODE", "eager").strip().lower() != "kernel":
         return eager_rotary_emb(x, freqs)
+    reasons = []
     for name in _requested_backends():
-        backend = FUSED_BACKENDS[name]
         try:
-            return backend(x, freqs)
-        except BackendUnavailable:
-            continue
+            return FUSED_BACKENDS[name](x, freqs)
+        except BackendUnavailable as exc:
+            reasons.append(f"{name}: {exc}")
         except Exception as exc:  # noqa: BLE001 - a launch failure must not stop training
             _warn_once(name, exc)
-            continue
+            reasons.append(f"{name}: {type(exc).__name__}: {exc}")
+    # Nothing fused could run. Say so once: otherwise `LINGBOT_ROPE_MODE=kernel` or a
+    # pinned `LINGBOT_ROPE_BACKEND` silently measures the eager path while looking like
+    # it is measuring the fused kernel.
+    detail = "; ".join(reasons) if reasons else "no fused backend requested"
+    pinned = os.environ.get("LINGBOT_ROPE_BACKEND", "").strip().lower()
+    if pinned:
+        _warn_once(
+            f"pinned-{pinned}",
+            RuntimeError(
+                f"LINGBOT_ROPE_BACKEND={pinned} cannot run this call ({detail}); the result "
+                "comes from the fp64 eager path, so an A/B measurement here is not "
+                "measuring the fused kernel"
+            ),
+        )
+    else:
+        _warn_once(
+            "all-eager",
+            RuntimeError(f"every fused RoPE backend declined this call ({detail}); using eager"),
+        )
     return eager_rotary_emb(x, freqs)

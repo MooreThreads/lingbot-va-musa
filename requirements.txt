@@ -28,5 +28,7 @@ wandb
 # variant (version >= 0.1.4 carries the rope_3d op this path needs):
 #   pip install "mu-space==0.1.4+musa5.2.0" \
 #       --index-url https://dl.mthreads.com/repo/api/pypi/pypi/simple
-# Without it the path uses the Triton kernel, and with neither it falls back
-# to the fp64 eager expression.
+# 0.1.4 is not on that index yet (0.1.3 is the newest there), so until it ships
+# build from https://github.com/MooreThreads/muSPACE to get rope_3d. Without
+# muSPACE the path uses the Triton kernel, and with neither it falls back to
+# the fp64 eager expression.

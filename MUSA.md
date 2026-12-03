@@ -95,6 +95,10 @@ pip install "mu-space==0.1.4+musa5.2.0" \
 `+musa4.3.8`，所以**不写全 `==` 时 pip 会挑 5.2.0 那个**，在 4.3.8 环境里就会装错；要么写全，
 要么用下面的源码构建。
 
+> **0.1.4 还没发到索引上**：`https://dl.mthreads.com/repo/api/pypi/pypi/simple` 目前最新是
+> `0.1.3+musa5.2.0` / `0.1.3+musa4.3.8`，所以上面那条 `== 0.1.4+...` 现在会报
+> `No matching distribution found`。0.1.4 发布前用源码构建拿 `rope_3d`；发布后上面的命令即可用。
+
 从源码构建（要跟 master，或索引里还没有需要的版本时）：
 
 ```bash
@@ -116,8 +120,24 @@ python -m pip install --force-reinstall --no-deps dist/mu_space-*.whl
 python -c "from mu_space.ops import rope_3d; print(rope_3d)"
 ```
 
-版本不带 `rope_3d` 时本模块不会报错，会自动回落到 `triton`（或 `eager`）——可以用
-`LINGBOT_ROPE_BACKEND` 或 `rope_backend()` 看当前实际选中的后端。
+版本不带 `rope_3d` 时本模块不会报错，会自动回落到 `triton`（或 `eager`），并 warn 一次说明
+是哪个后端、因为什么原因被跳过——用 `LINGBOT_ROPE_BACKEND` 或 `rope_backend(x, freqs)` 可以看
+当前实际选中的后端。显式钉了 `LINGBOT_ROPE_BACKEND` 但该后端跑不了时，warning 会直接指出
+「这次 A/B 测的不是 fused kernel」。
+
+### 批量与表格形状
+
+两个 kernel 都支持 `B > 1`（`batch_native_attention` 的 `MBS > 1` 场景），但表格必须是
+**按 batch 的广播形状** `[B, L, 1, D/2]`：
+
+* `mu_space.ops.rope_3d` 自己走表行，因此要求 `freqs.shape[0] == x.shape[0]`——传 `[1, L, 1, D/2]`
+  给 `B=2` 的激活会被拒绝（`freqs batch must match x`），本模块会给出明确原因后回落。
+* `triton` 后端同样要求 `[B, L, 1, D/2]`。
+* 表里**不能有 head 轴**（`[B, L, H, D/2]`）：kernel 按下标取行，带 head 轴会读到错行而静默算错
+  （实测 `max_abs` 1.49）。这类输入现在会在入口被拒绝。
+
+`eager` 路径仍然接受 `[B, L, H, D/2]`（它按复数乘法广播），所以需要 per-head 表时应显式
+`LINGBOT_ROPE_MODE=eager`。
 
 `LINGBOT_ROPE_MODE` 控制是否启用 fused 路径：
 
@@ -130,8 +150,20 @@ python -c "from mu_space.ops import rope_3d; print(rope_3d)"
 
 `mu_space.ops.rope_3d` 的 FFI 入口按 DLPack 设备类型校验，只接受真正的 MUSA 张量。
 torchada 把 `cuda:N` 映射到 MUSA 之后张量带的是 cuda 设备字符串，此时这一层会自动跳过，
-落到 `triton`。也就是说不开 torchada 的 `LINGBOT_DEVICE=musa` 模式走 `mu_space`，
-开 torchada 的模式走 `triton`，两者都比 `eager` 快。
+落到 `triton`。
+
+注意要真正命中 `mu_space`，光设 `LINGBOT_DEVICE=musa` 不够——`bootstrap_musa()` 只要发现装了
+torchada 就仍会启用它，张量依然是 `cuda:N`。必须**同时**关掉它：
+
+```bash
+export LINGBOT_DEVICE=musa
+export LINGBOT_DISABLE_TORCHADA=1   # 少了这一句，mu_space 层会被跳过
+```
+
+代价是 `default_attn_mode()` 会把 `flex` / `flashattn` 降级成 `torch` SDPA。两者取舍：
+开 torchada → flex attention 可用、RoPE 走 `triton`（前向 2.70x / 前向+反向 1.80x）；
+关 torchada → attention 走 SDPA、RoPE 走 `mu_space`（4.02x / 2.98x）。用
+`rope_backend(x, freqs)` 可以确认当前实际命中的是哪一层。
 
 ### 对照数据
 
@@ -172,6 +204,8 @@ iterations 100 / repeats 5，设备事件计时）：
 | `LINGBOT_DISABLE_TORCHADA=1` | 禁用 torchada（flex 将降级为 torch） |
 | `LINGBOT_DIST_BACKEND=nccl` | 分布式后端（torchada 下推荐 nccl） |
 | `LINGBOT_DISABLE_FLEX=1` | 禁用 flex attention 编译 |
+| `LINGBOT_ROPE_MODE=eager\|kernel` | RoPE 是否走 fused kernel（默认 `eager`，逐位不变） |
+| `LINGBOT_ROPE_BACKEND=mu_space\|triton` | 把 fused RoPE 后端钉到某一个，用于 A/B |
 
 ## 注意
 
