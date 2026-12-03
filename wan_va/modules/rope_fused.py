@@ -129,9 +129,9 @@ def _musa_guard(x: torch.Tensor, freqs: torch.Tensor) -> str | None:
     """
     if _load_rope_3d() is None:
         return "mu_space is not importable"
-    # The kernel is a MUSA kernel: its FFI entry refuses any other device, and a
-    # torchada-mapped ``cuda:N`` tensor is not a MUSA tensor there, so require the
-    # plain torch_musa device type instead of probing the call.
+    # The kernel is a MUSA kernel and its FFI entry refuses any other device. torchada
+    # maps ``cuda:N`` onto a MUSA device, so a tensor it creates is already musa-typed
+    # and passes this check; only a real CPU / CUDA tensor reaches the rejection.
     if x.device.type != "musa":
         return f"mu_space needs a musa tensor, got {x.device.type}"
     if x.dim() != 4:

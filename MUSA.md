@@ -148,22 +148,24 @@ python -c "from mu_space.ops import rope_3d; print(rope_3d)"
 
 ### 注意 torchada
 
-`mu_space.ops.rope_3d` 的 FFI 入口按 DLPack 设备类型校验，只接受真正的 MUSA 张量。
-torchada 把 `cuda:N` 映射到 MUSA 之后张量带的是 cuda 设备字符串，此时这一层会自动跳过，
-落到 `triton`。
+`mu_space.ops.rope_3d` 的 FFI 入口按 DLPack 设备类型校验，只接受 MUSA 张量。torchada 把
+`cuda:N` **映射成 MUSA 设备**：装了 torchada 之后 `torch.device("cuda:0")` 就是
+`device(type='musa', index=0)`，`torch.empty(device="cuda:0")` 拿到的张量
+`.device.type == "musa"`（torchada 0.1.86 与 0.1.116 实测一致）。
 
-注意要真正命中 `mu_space`，光设 `LINGBOT_DEVICE=musa` 不够——`bootstrap_musa()` 只要发现装了
-torchada 就仍会启用它，张量依然是 `cuda:N`。必须**同时**关掉它：
+因此**默认训练路径（torchada 开启）就会命中 `mu_space`**，不需要为了 RoPE 关掉 torchada——
+关掉反而会失去 flex attention。`LINGBOT_DISABLE_TORCHADA=1` 只适用于没有 torchada 的环境：
+此时设备字符串变成 `musa:N`、`default_attn_mode()` 把 flex/flashattn 降级成 SDPA，但 RoPE 仍然
+走 `mu_space`。
 
-```bash
-export LINGBOT_DEVICE=musa
-export LINGBOT_DISABLE_TORCHADA=1   # 少了这一句，mu_space 层会被跳过
-```
+两种模式下 RoPE 都是同一个 kernel，差别只在 attention 后端：
 
-代价是 `default_attn_mode()` 会把 `flex` / `flashattn` 降级成 `torch` SDPA。两者取舍：
-开 torchada → flex attention 可用、RoPE 走 `triton`（前向 2.70x / 前向+反向 1.80x）；
-关 torchada → attention 走 SDPA、RoPE 走 `mu_space`（4.02x / 2.98x）。用
-`rope_backend(x, freqs)` 可以确认当前实际命中的是哪一层。
+| 模式 | attention | RoPE |
+| --- | --- | --- |
+| torchada 开（默认） | flex（BlockMask） | `mu_space` |
+| torchada 关 | torch SDPA | `mu_space` |
+
+用 `rope_backend(x, freqs)` 可以确认当前实际命中的是哪一层。
 
 ### 对照数据
 
@@ -201,7 +203,7 @@ iterations 100 / repeats 5，设备事件计时）：
 | 变量 | 说明 |
 |---|---|
 | `LINGBOT_DEVICE=musa` | 强制使用 MUSA |
-| `LINGBOT_DISABLE_TORCHADA=1` | 禁用 torchada（flex 将降级为 torch） |
+| `LINGBOT_DISABLE_TORCHADA=1` | 禁用 torchada（flex 降级为 torch SDPA；RoPE 仍走 `mu_space`） |
 | `LINGBOT_DIST_BACKEND=nccl` | 分布式后端（torchada 下推荐 nccl） |
 | `LINGBOT_DISABLE_FLEX=1` | 禁用 flex attention 编译 |
 | `LINGBOT_ROPE_MODE=eager\|kernel` | RoPE 是否走 fused kernel（默认 `eager`，逐位不变） |
