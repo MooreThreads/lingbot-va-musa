@@ -32,7 +32,13 @@ sys.path.insert(0, str(REPO_ROOT / "wan_va"))
 
 import torch  # noqa: E402
 
-from utils.device import get_torch_device, is_torchada_active, synchronize  # noqa: E402
+from utils.device import (  # noqa: E402
+    default_attn_mode,
+    get_torch_device,
+    is_torchada_active,
+    supports_flex_attention,
+    synchronize,
+)
 from utils.musa_bootstrap import bootstrap_musa  # noqa: E402
 
 from modules.model import WanRotaryPosEmbed  # noqa: E402
@@ -64,6 +70,14 @@ def parse_args() -> argparse.Namespace:
         "--guards",
         action="store_true",
         help="only run the boundary self-check: every rejected input must raise BackendUnavailable",
+    )
+    parser.add_argument(
+        "--torchada",
+        action="store_true",
+        help=(
+            "require torchada to be active (the repo's default mode) and report how it maps "
+            "cuda:N onto MUSA; fails when torchada is absent or disabled"
+        ),
     )
     parser.add_argument("--lr", type=float, default=1e-2, help="step size of the trajectory")
     parser.add_argument("--warmup", type=int, default=20)
@@ -208,6 +222,33 @@ def main() -> int:
     bootstrap_musa()
     device = get_torch_device(0)
     dtype = getattr(torch, args.dtype)
+    if args.torchada:
+        try:
+            import torchada
+        except ImportError:
+            print(
+                "--torchada was requested but torchada is not importable; install it "
+                "(pip install torchada) or drop the flag"
+            )
+            return 2
+        if not is_torchada_active():
+            print(
+                "--torchada was requested but torchada is not active; check whether "
+                "LINGBOT_DISABLE_TORCHADA=1 is set"
+            )
+            return 2
+        print(f"torchada {getattr(torchada, '__version__', '?')} active")
+        print(f"  torch.device('cuda:0')              -> {torch.device('cuda:0')!r}")
+        probe = torch.empty(1, device="cuda:0")
+        print(f"  torch.empty(device='cuda:0').device -> {probe.device!r} "
+              f"(type {probe.device.type})")
+        print(f"  supports_flex_attention() {supports_flex_attention()} | "
+              f"default_attn_mode('flex') {default_attn_mode('flex')}")
+        del probe
+        if torch.device("cuda:0").type != "musa":
+            print("  unexpected: torchada did not map cuda:0 onto a MUSA device")
+            return 2
+
     if args.guards:
         os.environ.setdefault("LINGBOT_ROPE_MODE", "kernel")
         return 1 if guard_self_check(device, dtype) else 0
@@ -220,7 +261,7 @@ def main() -> int:
     case_x, case_freqs = build_case(args, device, dtype)
     print(
         f"activation {tuple(case_x.shape)} {case_x.dtype}, table {tuple(case_freqs.shape)} "
-        f"{case_freqs.dtype}, pairs {case_x.numel() // 2}"
+        f"{case_freqs.dtype}, pairs {case_x.numel() // 2}, x.device.type {case_x.device.type}"
     )
 
     usable = ["eager"]
