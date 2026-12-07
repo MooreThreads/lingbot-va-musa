@@ -25,6 +25,7 @@ from torch.nn.attention.flex_attention import (
     and_masks,
     or_masks
 )
+from .rope_fused import apply_rotary_emb
 from functools import partial
 
 try:
@@ -571,13 +572,6 @@ class WanAttention(torch.nn.Module):
         _check_finite(key, f"{self._diagnostic_name}.normalized_key")
         _check_finite(value, f"{self._diagnostic_name}.normalized_value")
         if rotary_emb is not None:
-
-            def apply_rotary_emb(x, freqs):
-                x_out = torch.view_as_complex(
-                    x.to(torch.float64).reshape(x.shape[0], x.shape[1],
-                                                x.shape[2], -1, 2))
-                x_out = torch.view_as_real(x_out * freqs).flatten(3)
-                return x_out.to(x.dtype)
             query = apply_rotary_emb(query, rotary_emb)
             key = apply_rotary_emb(key, rotary_emb)
             _check_finite(query, f"{self._diagnostic_name}.rotary_query")

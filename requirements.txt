@@ -22,3 +22,13 @@ Pillow
 lerobot==0.3.3
 scipy
 wandb
+
+# Optional: the fused RoPE path prefers muSPACE's MUSA kernel when it is
+# installed. Install it from the MUSA package index, pinning the toolchain
+# variant (version >= 0.1.4 carries the rope_3d op this path needs):
+#   pip install "mu-space==0.1.4+musa5.2.0" \
+#       --index-url https://dl.mthreads.com/repo/api/pypi/pypi/simple
+# 0.1.4 is not on that index yet (0.1.3 is the newest there), so until it ships
+# build from https://github.com/MooreThreads/muSPACE to get rope_3d. Without
+# muSPACE the path uses the Triton kernel, and with neither it falls back to
+# the fp64 eager expression.
